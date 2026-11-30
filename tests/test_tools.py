@@ -190,11 +190,11 @@ class FakeClient:
 
         raise AClimateAPIError(404, "no polygon matches")
 
-    async def post_geoserver_point_data(self, request):
-        self._record(("point_data", request.model_dump(mode="json")))
-        from aclimatesdkpy.aclimate_models import PointDataResponse
-
-        return PointDataResponse(total_results=0, data=[])
+    async def post(self, path, json_body):
+        # Generic POST used by get_point_data_from_coordinates while the SDK's
+        # PointDataRequest rejects temporality="climatology".
+        self._record(("post", path, json_body))
+        return {"total_results": 0, "data": []}
 
 
 @pytest.fixture
@@ -260,9 +260,50 @@ def test_point_data_posts_a_request_body_with_lon_lat_order(harness):
             "end_date": "2024-06-30",
         },
     )
-    kind, body = client.calls[-1]
-    assert kind == "point_data"
+    kind, path, body = client.calls[-1]
+    assert kind == "post"
+    assert path == "/geoserver/point-data"
     assert body["coordinates"] == [[-76.30, 3.54]]
+    assert body["temporality"] == "daily", "the tool default follows the SDK default"
+
+
+def test_point_data_accepts_climatology_temporality(harness):
+    """Regression: the SDK's PointDataRequest does not accept 'climatology'
+    yet (its 2026-11-25 commit patched PolygonDataRequest by mistake), so the
+    tool must reach the API without going through that model."""
+    mcp, client = harness
+    result = call(
+        mcp,
+        "get_point_data_from_coordinates",
+        {
+            "lat": 3.54,
+            "lon": -76.30,
+            "workspace": "climate",
+            "store": "chirps",
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "temporality": "climatology",
+        },
+    )
+    kind, path, body = client.calls[-1]
+    assert body["temporality"] == "climatology"
+    assert structured_of(result)["total_results"] == 0
+
+
+def test_point_data_rejects_unknown_temporality(harness):
+    """The tool's own Literal still guards the input."""
+    mcp, client = harness
+    with pytest.raises(Exception):
+        call(
+            mcp,
+            "get_point_data_from_coordinates",
+            {
+                "lat": 3.54, "lon": -76.30, "workspace": "climate", "store": "chirps",
+                "start_date": "2024-01-01", "end_date": "2024-12-31",
+                "temporality": "decadal",
+            },
+        )
+    assert client.calls == []
 
 
 def test_location_id_schema_is_strict(harness):

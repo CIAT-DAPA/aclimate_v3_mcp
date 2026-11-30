@@ -36,7 +36,7 @@ dev = [
 [[package]]
 name = "aclimatesdkpy"
 version = "0.2.0"
-source = { git = "https://github.com/CIAT-DAPA/aclimatesdkpy.git#31139af6b12a9d728a2807ce1f9d8a39d3d64920" }
+source = { git = "https://github.com/CIAT-DAPA/aclimatesdkpy.git#7deb21c419467f25bcf768769ec09c78751d0b37" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },

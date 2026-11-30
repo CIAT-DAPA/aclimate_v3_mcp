@@ -590,13 +590,22 @@ def register_tools(mcp, get_client: GetClient, ctx: ContextBuilder) -> None:
     ) -> PointDataResponse:
         _validate_date_range(start_date, end_date)
         client = await get_client()
+        # TEMPORARY BYPASS of PointDataRequest: the API accepts
+        # temporality="climatology" but the SDK model does not yet - the
+        # 2026-11-25 SDK commit (1dea72f) added "climatology" to
+        # PolygonDataRequest instead of PointDataRequest, so building the
+        # typed request here fails with a literal_error. The generic
+        # client.post() keeps the same auth, 401-retry and error handling.
+        # Once the SDK fixes PointDataRequest and the uv.lock pin is bumped,
+        # revert to PointDataRequest + client.post_geoserver_point_data().
         # The API expects a POST body with coordinates as [longitude, latitude] pairs.
-        request = PointDataRequest(
-            coordinates=[[lon, lat]],
-            workspace=workspace,
-            store=store,
-            start_date=start_date,  # type: ignore[arg-type]  # pydantic coerces ISO str -> date
-            end_date=end_date,  # type: ignore[arg-type]
-            temporality=temporality,
-        )
-        return await client.post_geoserver_point_data(request)
+        body = {
+            "coordinates": [[lon, lat]],
+            "workspace": workspace,
+            "store": store,
+            "start_date": start_date,
+            "end_date": end_date,
+            "temporality": temporality,
+        }
+        data = await client.post("/geoserver/point-data", body)
+        return PointDataResponse.model_validate(data)
