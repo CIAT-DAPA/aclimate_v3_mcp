@@ -275,6 +275,20 @@ def _validate_date_range(start_date: str, end_date: str) -> None:
         )
 
 
+_CLIMATOLOGY_MONTHS = tuple(f"{m:02d}" for m in range(1, 13))
+
+
+def _validate_climatology_months(start_date: str, end_date: str) -> None:
+    """With temporality='climatology' the API takes months, not dates."""
+    for field, value in (("start_date", start_date), ("end_date", end_date)):
+        if value not in _CLIMATOLOGY_MONTHS:
+            raise ToolError(
+                f"With temporality='climatology', {field} must be a two-digit "
+                f"month from '01' to '12', got {value!r}. Example: "
+                "start_date='01', end_date='12' for the whole year."
+            )
+
+
 def _validate_month(value: int, field: str) -> None:
     if not 1 <= value <= 12:
         raise ToolError(f"{field} must be a month between 1 and 12, got {value}.")
@@ -577,7 +591,7 @@ def register_tools(mcp, get_client: GetClient, ctx: ContextBuilder) -> None:
         )
 
     @mcp.tool(name="get_point_data_from_coordinates",
-            description="Raster time series for a geographic point (latitude/longitude). Call list_raster_layers first to obtain valid workspace and store values. Dates are ISO YYYY-MM-DD.")
+            description="Raster time series for a geographic point (latitude/longitude). Call list_raster_layers first to obtain valid workspace and store values. start_date/end_date are ISO YYYY-MM-DD dates, EXCEPT with temporality='climatology', where they are two-digit months from '01' to '12' (e.g. '01' to '12' for the whole year).")
     @_tool_errors
     async def get_point_data_from_coordinates(
         lat: float,
@@ -588,24 +602,21 @@ def register_tools(mcp, get_client: GetClient, ctx: ContextBuilder) -> None:
         end_date: str,
         temporality: Literal["daily", "monthly", "annual", "climatology"] = "daily",
     ) -> PointDataResponse:
-        _validate_date_range(start_date, end_date)
+        # The date semantics follow the temporality (same as the API and the
+        # SDK model): calendar dates for daily/monthly/annual, months in MM
+        # format for climatology (normals have no years).
+        if temporality == "climatology":
+            _validate_climatology_months(start_date, end_date)
+        else:
+            _validate_date_range(start_date, end_date)
         client = await get_client()
-        # TEMPORARY BYPASS of PointDataRequest: the API accepts
-        # temporality="climatology" but the SDK model does not yet - the
-        # 2026-11-25 SDK commit (1dea72f) added "climatology" to
-        # PolygonDataRequest instead of PointDataRequest, so building the
-        # typed request here fails with a literal_error. The generic
-        # client.post() keeps the same auth, 401-retry and error handling.
-        # Once the SDK fixes PointDataRequest and the uv.lock pin is bumped,
-        # revert to PointDataRequest + client.post_geoserver_point_data().
         # The API expects a POST body with coordinates as [longitude, latitude] pairs.
-        body = {
-            "coordinates": [[lon, lat]],
-            "workspace": workspace,
-            "store": store,
-            "start_date": start_date,
-            "end_date": end_date,
-            "temporality": temporality,
-        }
-        data = await client.post("/geoserver/point-data", body)
-        return PointDataResponse.model_validate(data)
+        request = PointDataRequest(
+            coordinates=[[lon, lat]],
+            workspace=workspace,
+            store=store,
+            start_date=start_date,
+            end_date=end_date,
+            temporality=temporality,
+        )
+        return await client.post_geoserver_point_data(request)

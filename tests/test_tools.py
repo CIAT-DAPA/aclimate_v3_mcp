@@ -190,11 +190,11 @@ class FakeClient:
 
         raise AClimateAPIError(404, "no polygon matches")
 
-    async def post(self, path, json_body):
-        # Generic POST used by get_point_data_from_coordinates while the SDK's
-        # PointDataRequest rejects temporality="climatology".
-        self._record(("post", path, json_body))
-        return {"total_results": 0, "data": []}
+    async def post_geoserver_point_data(self, request):
+        self._record(("point_data", request.model_dump(mode="json")))
+        from aclimatesdkpy.aclimate_models import PointDataResponse
+
+        return PointDataResponse(total_results=0, data=[])
 
 
 @pytest.fixture
@@ -260,34 +260,84 @@ def test_point_data_posts_a_request_body_with_lon_lat_order(harness):
             "end_date": "2024-06-30",
         },
     )
-    kind, path, body = client.calls[-1]
-    assert kind == "post"
-    assert path == "/geoserver/point-data"
+    kind, body = client.calls[-1]
+    assert kind == "point_data"
     assert body["coordinates"] == [[-76.30, 3.54]]
     assert body["temporality"] == "daily", "the tool default follows the SDK default"
 
 
-def test_point_data_accepts_climatology_temporality(harness):
-    """Regression: the SDK's PointDataRequest does not accept 'climatology'
-    yet (its 2026-11-25 commit patched PolygonDataRequest by mistake), so the
-    tool must reach the API without going through that model."""
+def test_point_data_climatology_takes_months_not_dates(harness):
+    """With temporality='climatology' the API expects months in MM format
+    ('01'..'12'), not calendar dates (verified against the live API,
+    2026-12-02). The whole year is start='01', end='12'."""
     mcp, client = harness
     result = call(
         mcp,
         "get_point_data_from_coordinates",
         {
-            "lat": 3.54,
-            "lon": -76.30,
-            "workspace": "climate",
-            "store": "chirps",
-            "start_date": "2024-01-01",
-            "end_date": "2024-12-31",
+            "lat": 15.0,
+            "lon": -90.0,
+            "workspace": "climate_historical_climatology",
+            "store": "climate_historical_climatology:climate_historical_climatology_gt_prec",
+            "start_date": "01",
+            "end_date": "12",
             "temporality": "climatology",
         },
     )
-    kind, path, body = client.calls[-1]
+    kind, body = client.calls[-1]
+    assert kind == "point_data"
     assert body["temporality"] == "climatology"
+    assert body["start_date"] == "01" and body["end_date"] == "12"
     assert structured_of(result)["total_results"] == 0
+
+
+def test_point_data_climatology_rejects_iso_dates(harness):
+    """An ISO date with climatology is the mistake an agent will make; the
+    error must teach the month format before spending the API call."""
+    mcp, client = harness
+    with pytest.raises(ToolError, match="two-digit month"):
+        call(
+            mcp,
+            "get_point_data_from_coordinates",
+            {
+                "lat": 15.0, "lon": -90.0, "workspace": "w", "store": "s",
+                "start_date": "2000-01-01", "end_date": "2000-12-31",
+                "temporality": "climatology",
+            },
+        )
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("bad", ["0", "1", "13", "00", "enero"])
+def test_point_data_climatology_rejects_invalid_months(harness, bad):
+    mcp, client = harness
+    with pytest.raises(ToolError, match="'01' to '12'"):
+        call(
+            mcp,
+            "get_point_data_from_coordinates",
+            {
+                "lat": 15.0, "lon": -90.0, "workspace": "w", "store": "s",
+                "start_date": bad, "end_date": "12",
+                "temporality": "climatology",
+            },
+        )
+    assert client.calls == []
+
+
+def test_point_data_daily_still_requires_iso_dates(harness):
+    """The month shorthand is only for climatology."""
+    mcp, client = harness
+    with pytest.raises(ToolError, match="YYYY-MM-DD"):
+        call(
+            mcp,
+            "get_point_data_from_coordinates",
+            {
+                "lat": 15.0, "lon": -90.0, "workspace": "w", "store": "s",
+                "start_date": "01", "end_date": "12",
+                "temporality": "daily",
+            },
+        )
+    assert client.calls == []
 
 
 def test_point_data_rejects_unknown_temporality(harness):
