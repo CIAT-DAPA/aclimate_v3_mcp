@@ -178,3 +178,25 @@ class AdminAreaSearchResult(BaseModel):
     description: str = Field(description="The search text, matched partially and case-insensitively against every text attribute of the layer")
     total_matches: int
     matches: list[AdminAreaMatch] = Field(default_factory=list)
+
+
+class PolygonAreaStats(BaseModel):
+    """Zonal statistics of a raster time series clipped to an administrative area.
+
+    The polygon never travels through the agent: it is fetched and applied
+    server-side, and only the per-date statistics come back."""
+
+    layer: str
+    description: str = Field(description="The search text used to find the area")
+    matched_areas: list[str] = Field(
+        default_factory=list,
+        description="Best-effort names of the areas whose polygons were used; if several matched, the statistics cover all of them together",
+    )
+    workspace: str
+    store: str
+    temporality: str
+    total_dates: int
+    stats: list[tuple[str, float, float, float, float, int]] = Field(
+        default_factory=list,
+        description="[date, mean, min, max, std, valid_pixels] per date, sorted; statistics are computed over the pixels inside the area (nodata excluded). With temporality='climatology' the date is a month '01'..'12'",
+    )
