@@ -62,6 +62,7 @@ class FakeClient:
         ]
         self.polygon_response = None
         self.polygon_zip = b""
+        self.layer_styles = None
         self.raise_on_call = None
 
     def _record(self, entry):
@@ -191,6 +192,14 @@ class FakeClient:
 
         raise AClimateAPIError(404, "no polygon matches")
 
+    async def get_geoserver_layer_styles(self, workspace, store):
+        self._record(("layer_styles", workspace, store))
+        from aclimatesdkpy.aclimate_models import LayerStylesResponse
+
+        if self.layer_styles is not None:
+            return LayerStylesResponse.model_validate(self.layer_styles)
+        return LayerStylesResponse(workspace=workspace, store=store, styles=[])
+
     async def post_geoserver_polygon_data(self, request):
         self._record(("polygon_data", request.model_dump(mode="json")))
         return self.polygon_zip
@@ -218,9 +227,17 @@ def call(mcp, name, args):
     return asyncio.run(mcp.call_tool(name, args))
 
 
+def content_of(result):
+    """Content blocks, whatever shape this mcp version returns them in."""
+    if isinstance(result, tuple):
+        return result[0]
+    if isinstance(result, list):
+        return result
+    return result.content
+
+
 def text_of(result):
-    content = result[0] if isinstance(result, tuple) else result.content
-    return content[0].text
+    return content_of(result)[0].text
 
 
 def structured_of(result):
@@ -903,3 +920,172 @@ def test_polygon_stats_all_nodata_is_explicit(harness):
         **POLYGON_ARGS, "start_date": "2024-01-01",
     }))
     assert "no valid pixels" in text
+
+
+# ── polygon climate maps (ImageContent) ───────────────────────────────────────
+
+def test_polygon_map_returns_text_plus_png_images(harness):
+    """One PNG per date as MCP ImageContent, preceded by a text summary the
+    text-only agent can narrate."""
+    import base64
+
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({
+        "01.tif": [[1.0, 2.0], [3.0, -9999.0]],
+        "02.tif": [[10.0, -9999.0], [30.0, 20.0]],
+    })
+    result = call(mcp, "get_polygon_climate_map", {
+        **POLYGON_ARGS, "start_date": "01", "end_date": "02", "temporality": "climatology",
+    })
+    content = content_of(result)
+    assert content[0].type == "text"
+    text = content[0].text
+    assert "2 climate map(s)" in text
+    assert "01 to 02" in text
+    assert "1.0 to 30.0" in text, "the summary states the shared color scale"
+    assert "No usable GeoServer style" in text, "no style configured -> fallback declared"
+    images = [c for c in content if c.type == "image"]
+    assert len(images) == 2
+    for image in images:
+        assert image.mimeType == "image/png"
+        png = base64.b64decode(image.data)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n", "valid PNG payload"
+        assert len(png) > 5000, "a styled map, not an empty canvas"
+
+
+def test_polygon_map_caps_the_number_of_maps(harness):
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({
+        f"2024-01-{d:02d}.tif": [[float(d)]] for d in range(1, 14)
+    })
+    with pytest.raises(ToolError, match="get_polygon_climate_stats"):
+        call(mcp, "get_polygon_climate_map", {
+            **POLYGON_ARGS, "start_date": "2024-01-01", "end_date": "2024-01-13",
+        })
+
+
+def test_polygon_map_no_admin_match_is_explicit(harness):
+    mcp, client = harness
+    client.polygon_response = None  # FakeClient raises AClimateAPIError(404)
+    text = text_of(call(mcp, "get_polygon_climate_map", {
+        **POLYGON_ARGS, "start_date": "2024-01-01",
+    }))
+    assert "No administrative area" in text
+
+
+def test_palette_heuristic_follows_the_variable():
+    from aclimate_mcp.tools import _palette_for
+
+    assert _palette_for("chirps_gt_prec", "climate") == "YlGnBu"
+    assert _palette_for("era5_tmax_daily", "climate") == "YlOrRd"
+    assert _palette_for("something_else", "workspace") == "viridis"
+
+
+# ── official GeoServer styles on maps ─────────────────────────────────────────
+
+PREC_STYLE = {
+    "workspace": "climate_historical_climatology",
+    "store": "climate_historical_climatology:climate_historical_climatology_gt_prec",
+    "styles": [
+        {
+            "name": "prec_official",
+            "title": "Precipitacion",
+            "is_default": True,
+            "color_map_type": "ramp",
+            "color_map": [
+                {"color": "#000000", "quantity": 0.0, "opacity": 0.0, "label": "0"},
+                {"color": "#0000ff", "quantity": 10.0, "label": "10"},
+                {"color": "#ff0000", "quantity": 40.0, "label": "40 mm"},
+            ],
+        }
+    ],
+}
+
+
+def test_polygon_map_uses_the_official_geoserver_style(harness):
+    """The maps use the layer's own SLD color map: the summary names the style
+    and its official scale (from the quantities, not from the data), and the
+    rendered pixels follow the style's colors."""
+    import base64
+    import io
+
+    from PIL import Image as PILImage
+
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.layer_styles = PREC_STYLE
+    client.polygon_zip = make_zip_of_tifs({"06.tif": [[40.0, 40.0], [40.0, -9999.0]]})
+    result = call(mcp, "get_polygon_climate_map", {
+        **POLYGON_ARGS, "start_date": "06", "temporality": "climatology",
+    })
+    content = content_of(result)
+    text = content[0].text
+    assert "Official GeoServer style 'prec_official'" in text
+    assert "0.0 to 40.0" in text, "scale comes from the style quantities"
+    assert ("layer_styles", POLYGON_ARGS["workspace"], POLYGON_ARGS["store"]) in client.calls
+    # pixel check: values at the top break must render red (#ff0000)
+    png = base64.b64decode(content[1].data)
+    image = PILImage.open(io.BytesIO(png)).convert("RGBA")
+    reds = sum(
+        1
+        for x in range(0, image.width, 5)
+        for y in range(0, image.height, 5)
+        if (lambda px: px[0] > 180 and px[1] < 80 and px[2] < 80 and px[3] > 200)(image.getpixel((x, y)))
+    )
+    assert reds > 20, "data pixels at the top break should be painted red by the style"
+
+
+def test_polygon_map_survives_a_failing_styles_endpoint(harness):
+    """Styling must never break the maps: if the styles call fails, the tool
+    falls back to the heuristic palette and says so."""
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({"06.tif": [[5.0]]})
+
+    async def boom(workspace, store):
+        raise RuntimeError("styles endpoint down")
+
+    client.get_geoserver_layer_styles = boom
+    result = call(mcp, "get_polygon_climate_map", {
+        **POLYGON_ARGS, "start_date": "06", "temporality": "climatology",
+    })
+    text = content_of(result)[0].text
+    assert "No usable GeoServer style" in text
+    assert len([c for c in content_of(result) if c.type == "image"]) == 1
+
+
+def test_style_colormap_semantics():
+    """ramp interpolates with the official vmin/vmax; intervals paints flat
+    bands; styles without usable numeric breaks are skipped."""
+    from aclimatesdkpy.aclimate_models import LayerStylesResponse
+
+    from aclimate_mcp.tools import _style_colormap
+
+    ramp = _style_colormap(LayerStylesResponse.model_validate(PREC_STYLE))
+    assert ramp is not None
+    cmap, norm, vmin, vmax, name = ramp
+    assert (vmin, vmax, name) == (0.0, 40.0, "prec_official")
+    r, g, b, a = cmap(norm(40.0))
+    assert r > 0.9 and g < 0.1 and b < 0.1, "top break renders the style's red"
+    assert cmap(norm(0.0))[3] == 0.0, "opacity 0 on the lowest break is honored"
+
+    intervals = _style_colormap(LayerStylesResponse.model_validate({
+        "workspace": "w", "store": "s",
+        "styles": [{"name": "bands", "color_map_type": "intervals", "color_map": [
+            {"color": "#111111", "quantity": 0.0},
+            {"color": "#00ff00", "quantity": 10.0},
+            {"color": "#0000ff", "quantity": 20.0},
+        ]}],
+    }))
+    assert intervals is not None
+    cmap, norm, vmin, vmax, name = intervals
+    assert (vmin, vmax) == (0.0, 20.0)
+    r, g, b, a = cmap(norm(5.0))
+    assert g > 0.9 and r < 0.1, "values in the first band paint the first band color"
+
+    assert _style_colormap(LayerStylesResponse.model_validate({
+        "workspace": "w", "store": "s",
+        "styles": [{"name": "empty", "color_map_type": None, "color_map": []}],
+    })) is None
