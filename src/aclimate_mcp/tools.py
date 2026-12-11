@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 import httpx
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.utilities.types import Image
 from pydantic import BaseModel, Field
 
 from aclimatesdkpy import AClimateClient
@@ -257,6 +258,118 @@ def _zonal_stats_from_zip(zip_bytes: bytes) -> list[tuple[str, float, float, flo
                     )
                 )
     return rows
+
+
+MAX_MAPS_PER_CALL = 12
+
+
+def _style_colormap(styles_response):
+    """(cmap, norm, vmin, vmax, style_name) from the layer's GeoServer style.
+
+    Uses the first style (the default one, per the API contract) that has a
+    usable color map: at least two entries with numeric quantities. Honors the
+    SLD semantics: "ramp" interpolates between breaks; "intervals"/"values"
+    paint flat bands between consecutive breaks. Entry opacity becomes alpha
+    (styles often mark their lowest break fully transparent). Returns None
+    when no style qualifies, so the caller falls back to the heuristic."""
+    from matplotlib.colors import (
+        BoundaryNorm,
+        LinearSegmentedColormap,
+        ListedColormap,
+        Normalize,
+        to_rgba,
+    )
+
+    for style in (styles_response.styles if styles_response else []) or []:
+        entries = [e for e in style.color_map if e.quantity is not None and e.color]
+        if len(entries) < 2:
+            continue
+        entries.sort(key=lambda e: e.quantity)
+        quantities = [float(e.quantity) for e in entries]
+        vmin, vmax = quantities[0], quantities[-1]
+        if vmax <= vmin:
+            continue
+        colors = [
+            to_rgba(e.color, alpha=1.0 if e.opacity is None else float(e.opacity))
+            for e in entries
+        ]
+        if style.color_map_type == "ramp" or style.color_map_type is None:
+            positions = [(q - vmin) / (vmax - vmin) for q in quantities]
+            cmap = LinearSegmentedColormap.from_list(
+                style.name, list(zip(positions, colors))
+            )
+            norm = Normalize(vmin=vmin, vmax=vmax)
+        else:  # "intervals" / "values": flat band up to each break
+            cmap = ListedColormap(colors[1:], name=style.name)
+            norm = BoundaryNorm(quantities, ncolors=len(colors) - 1)
+        cmap = cmap.copy()
+        cmap.set_bad(alpha=0)  # nodata (outside the polygon) stays transparent
+        return cmap, norm, vmin, vmax, style.name
+    return None
+
+
+def _palette_for(store: str, workspace: str) -> str:
+    """Colormap heuristic from the layer naming; generic fallback."""
+    text = f"{workspace} {store}".lower()
+    if "prec" in text or "rain" in text or "lluvia" in text:
+        return "YlGnBu"
+    if "tmax" in text or "temp" in text or "heat" in text:
+        return "YlOrRd"
+    if "tmin" in text:
+        return "PuBu"
+    if "srad" in text or "solar" in text or "rad" in text:
+        return "YlOrBr"
+    return "viridis"
+
+
+def _rasters_from_zip(zip_bytes: bytes):
+    """[(date, masked_array, extent)] from the API's ZIP of clipped GeoTIFFs."""
+    import io
+    import zipfile
+
+    from rasterio.io import MemoryFile
+
+    rasters = []
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        for name in sorted(archive.namelist()):
+            if not name.lower().endswith((".tif", ".tiff")):
+                continue
+            with MemoryFile(archive.read(name)) as memory, memory.open() as src:
+                band = src.read(1, masked=True)
+                if int(band.count()) == 0:
+                    continue
+                stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                bounds = src.bounds
+                rasters.append(
+                    (stem, band, [bounds.left, bounds.right, bounds.bottom, bounds.top])
+                )
+    return rasters
+
+
+def _render_map_png(band, extent, title: str, cmap, norm) -> bytes:
+    """One styled PNG from a clipped raster: transparent nodata, shared scale.
+
+    Uses matplotlib's object-oriented API (no pyplot) so no global state leaks
+    between concurrent tool calls. Imported lazily, like rasterio."""
+    import io
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(6.4, 4.4), dpi=110)
+    FigureCanvasAgg(figure)
+    ax = figure.add_subplot()
+    image = ax.imshow(band, cmap=cmap, norm=norm, extent=extent, origin="upper")
+    colorbar = figure.colorbar(image, ax=ax, shrink=0.85, pad=0.02)
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("Longitude", fontsize=8)
+    ax.set_ylabel("Latitude", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.grid(alpha=0.2, linewidth=0.4)
+    figure.tight_layout()
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format="png", facecolor="white")
+    return buffer.getvalue()
 
 
 # ── ERROR TRANSLATION ─────────────────────────────────────────────────────────
@@ -713,6 +826,120 @@ def register_tools(mcp, get_client: GetClient, ctx: ContextBuilder) -> None:
             total_dates=len(stats),
             stats=stats,
         )
+
+    @mcp.tool(name="get_polygon_climate_map",
+            description="Rendered climate maps for an administrative area: finds the area's polygon (same search as find_admin_area), clips the raster time series to it server-side, and returns one map image per date (PNG, shared color scale across dates, nodata transparent) plus a text summary. The polygon never travels through the conversation. Get the layer from list_admin_area_layers and workspace/store from list_raster_layers. start_date/end_date are ISO YYYY-MM-DD dates, EXCEPT with temporality='climatology', where they are two-digit months '01'..'12' (the full year '01'-'12' yields 12 monthly maps). At most "
+            + str(MAX_MAPS_PER_CALL)
+            + " maps per call - narrow the range, or use get_polygon_climate_stats for long series.")
+    @_tool_errors
+    async def get_polygon_climate_map(
+        layer: str,
+        description: str,
+        workspace: str,
+        store: str,
+        start_date: str,
+        end_date: str | None = None,
+        temporality: Literal["daily", "monthly", "annual", "climatology"] = "daily",
+    ):
+        if temporality == "climatology":
+            _validate_climatology_months(start_date, end_date if end_date is not None else start_date)
+        elif end_date is None:
+            _iso_date(start_date, "start_date")
+        else:
+            _validate_date_range(start_date, end_date)
+        client = await get_client()
+        try:
+            geojson = await client.get_geoserver_admin_area_polygon(
+                layer=layer, description=description
+            )
+        except AClimateAPIError as exc:
+            if exc.status_code == 404:
+                return (
+                    f"No administrative area in layer {layer!r} matches "
+                    f"{description!r}. Check the layer name with "
+                    "list_admin_area_layers, or try a shorter search text "
+                    "(the match is partial and case-insensitive)."
+                )
+            raise
+        features = (geojson or {}).get("features") or []
+        if not features:
+            return (
+                f"No administrative area in layer {layer!r} matches "
+                f"{description!r}. Try a shorter search text (the match is "
+                "partial and case-insensitive)."
+            )
+        request = PolygonDataRequest(
+            polygon=geojson,
+            start_date=start_date,
+            end_date=end_date,
+            workspace=workspace,
+            store=store,
+            temporality=temporality,
+        )
+        zip_bytes = await client.post_geoserver_polygon_data(request)
+        rasters = _rasters_from_zip(zip_bytes)
+        if not rasters:
+            return (
+                "The clipped rasters contain no valid pixels for these "
+                "parameters. The area may fall outside the raster coverage, or "
+                "there is no data for these dates; check the layer/store with "
+                "list_raster_layers."
+            )
+        if len(rasters) > MAX_MAPS_PER_CALL:
+            raise ToolError(
+                f"The range produces {len(rasters)} maps, above the limit of "
+                f"{MAX_MAPS_PER_CALL} per call. Narrow start_date/end_date, or "
+                "use get_polygon_climate_stats for long series."
+            )
+        # Official GeoServer style for this layer: same colors and breaks the
+        # AClimate viewers use. Falls back to the heuristic palette with a
+        # data-driven scale when the layer has no usable style.
+        styled = None
+        try:
+            styled = _style_colormap(
+                await client.get_geoserver_layer_styles(workspace=workspace, store=store)
+            )
+        except Exception:  # noqa: BLE001 - styling must never break the maps
+            styled = None
+        if styled is not None:
+            cmap, norm, vmin, vmax, style_name = styled
+            scale_note = (
+                f"Official GeoServer style '{style_name}': scale "
+                f"{round(vmin, 2)} to {round(vmax, 2)}, shared by all maps."
+            )
+        else:
+            from matplotlib import colormaps
+            from matplotlib.colors import Normalize
+
+            vmin = min(float(band.min()) for _, band, _ in rasters)
+            vmax = max(float(band.max()) for _, band, _ in rasters)
+            cmap = colormaps[_palette_for(store, workspace)].copy()
+            cmap.set_bad(alpha=0)
+            norm = Normalize(vmin=vmin, vmax=vmax)
+            scale_note = (
+                "No usable GeoServer style for this layer; heuristic palette "
+                f"with data-driven scale {round(vmin, 2)} to {round(vmax, 2)}, "
+                "shared by all maps."
+            )
+        area_names = _extract_area_names(features)
+        area_label = ", ".join(area_names) if area_names else description
+        images = [
+            Image(
+                data=_render_map_png(
+                    band, extent, f"{area_label} - {date}", cmap, norm
+                ),
+                format="png",
+            )
+            for date, band, extent in rasters
+        ]
+        dates = [date for date, _, _ in rasters]
+        summary = (
+            f"{len(images)} climate map(s) for {area_label} "
+            f"(layer {layer}, store {store}, {temporality}): dates "
+            f"{dates[0]} to {dates[-1]}. {scale_note} Pixels outside the "
+            "area are transparent."
+        )
+        return [summary, *images]
 
     @mcp.tool(name="get_point_data_from_coordinates",
             description="Raster time series for a geographic point (latitude/longitude). Call list_raster_layers first to obtain valid workspace and store values. start_date/end_date are ISO YYYY-MM-DD dates, EXCEPT with temporality='climatology', where they are two-digit months from '01' to '12' (e.g. '01' to '12' for the whole year).")
