@@ -61,6 +61,7 @@ class FakeClient:
             }
         ]
         self.polygon_response = None
+        self.polygon_zip = b""
         self.raise_on_call = None
 
     def _record(self, entry):
@@ -189,6 +190,10 @@ class FakeClient:
         from aclimatesdkpy.aclimate_api_error import AClimateAPIError
 
         raise AClimateAPIError(404, "no polygon matches")
+
+    async def post_geoserver_polygon_data(self, request):
+        self._record(("polygon_data", request.model_dump(mode="json")))
+        return self.polygon_zip
 
     async def post_geoserver_point_data(self, request):
         self._record(("point_data", request.model_dump(mode="json")))
@@ -789,3 +794,112 @@ def test_find_admin_area_empty_collection_is_explicit(harness):
     client.polygon_response = {"type": "FeatureCollection", "features": []}
     text = text_of(call(mcp, "find_admin_area", {"layer": "colombia_adm1", "description": "xyz"}))
     assert "No administrative area" in text
+
+
+# ── polygon climate stats (/geoserver/polygon-data) ───────────────────────────
+
+def make_zip_of_tifs(entries, nodata=-9999.0):
+    """entries: {filename: 2D list of values}; nodata marks outside-polygon pixels."""
+    import io
+    import zipfile
+
+    import numpy as np
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_origin
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, values in entries.items():
+            arr = np.array(values, dtype="float32")
+            with MemoryFile() as memory:
+                with memory.open(
+                    driver="GTiff", height=arr.shape[0], width=arr.shape[1], count=1,
+                    dtype="float32", nodata=nodata, crs="EPSG:4326",
+                    transform=from_origin(-90.5, 15.5, 0.05, 0.05),
+                ) as dst:
+                    dst.write(arr, 1)
+                archive.writestr(name, memory.read())
+    return buf.getvalue()
+
+
+POLYGON_ARGS = {
+    "layer": "guatemala_adm1",
+    "description": "alta verapaz",
+    "workspace": "climate_historical_climatology",
+    "store": "climate_historical_climatology:climate_historical_climatology_gt_prec",
+}
+
+
+def test_polygon_stats_computes_per_date_statistics(harness):
+    """The ZIP of clipped GeoTIFFs becomes compact per-date zonal statistics;
+    nodata pixels (outside the polygon) are excluded."""
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({
+        "2024-01-02.tif": [[10.0, -9999.0], [30.0, 20.0]],
+        "2024-01-01.tif": [[1.0, 2.0], [3.0, -9999.0]],
+    })
+    result = call(mcp, "get_polygon_climate_stats", {
+        **POLYGON_ARGS, "start_date": "2024-01-01", "end_date": "2024-01-02",
+    })
+    payload = structured_of(result)
+    assert payload["total_dates"] == 2
+    assert payload["matched_areas"] == ["Valle del Cauca", "Valle de Aburra"]
+    first, second = payload["stats"]
+    assert first == ["2024-01-01", 2.0, 1.0, 3.0, pytest.approx(0.8165, abs=1e-4), 3]
+    assert second[0] == "2024-01-02" and second[1] == 20.0 and second[5] == 3
+    # el poligono viajo al API tal cual, sin pasar por el agente
+    kind, body = client.calls[-1]
+    assert kind == "polygon_data"
+    assert body["polygon"]["type"] == "FeatureCollection"
+    assert body["temporality"] == "daily"
+
+
+def test_polygon_stats_climatology_takes_months(harness):
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({"01.tif": [[5.0]], "12.tif": [[7.0]]})
+    result = call(mcp, "get_polygon_climate_stats", {
+        **POLYGON_ARGS, "start_date": "01", "end_date": "12", "temporality": "climatology",
+    })
+    payload = structured_of(result)
+    assert [row[0] for row in payload["stats"]] == ["01", "12"]
+    kind, body = client.calls[-1]
+    assert body["start_date"] == "01" and body["end_date"] == "12"
+
+
+def test_polygon_stats_rejects_iso_dates_with_climatology(harness):
+    mcp, client = harness
+    with pytest.raises(ToolError, match="two-digit month"):
+        call(mcp, "get_polygon_climate_stats", {
+            **POLYGON_ARGS, "start_date": "2024-01-01", "temporality": "climatology",
+        })
+    assert client.calls == []
+
+
+def test_polygon_stats_single_date_omits_end_date(harness):
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({"2024-05-01.tif": [[4.0]]})
+    call(mcp, "get_polygon_climate_stats", {**POLYGON_ARGS, "start_date": "2024-05-01"})
+    kind, body = client.calls[-1]
+    assert body["end_date"] is None, "the API defaults end_date to start_date"
+
+
+def test_polygon_stats_no_admin_match_is_explicit(harness):
+    mcp, client = harness
+    client.polygon_response = None  # FakeClient raises AClimateAPIError(404)
+    text = text_of(call(mcp, "get_polygon_climate_stats", {
+        **POLYGON_ARGS, "start_date": "2024-01-01",
+    }))
+    assert "No administrative area" in text and "list_admin_area_layers" in text
+
+
+def test_polygon_stats_all_nodata_is_explicit(harness):
+    mcp, client = harness
+    client.polygon_response = GEOJSON_VALLE
+    client.polygon_zip = make_zip_of_tifs({"2024-01-01.tif": [[-9999.0, -9999.0]]})
+    text = text_of(call(mcp, "get_polygon_climate_stats", {
+        **POLYGON_ARGS, "start_date": "2024-01-01",
+    }))
+    assert "no valid pixels" in text

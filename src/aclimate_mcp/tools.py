@@ -21,6 +21,7 @@ from aclimatesdkpy.aclimate_models import (
     MinMaxMonthRecord,
     PointDataRequest,
     PointDataResponse,
+    PolygonDataRequest,
 )
 from aclimatesdkpy.context_builder import ContextBuilder
 from aclimate_mcp.models import (
@@ -28,6 +29,7 @@ from aclimate_mcp.models import (
     AdminAreaMatch,
     AdminAreaSearchResult,
     AvailableDateRange,
+    PolygonAreaStats,
     ClimateMeasureSeries,
     ClimatologyResponse,
     ClimatologyMeasureSeries,
@@ -200,6 +202,61 @@ def _summarize_feature(feature: dict) -> AdminAreaMatch:
         vertices=vertices,
         bbox=None if west is None else [west, south, east, north],
     )
+
+
+# ── ZONAL STATISTICS ──────────────────────────────────────────────────────────
+def _extract_area_names(features) -> list[str]:
+    """Best-effort display names for the matched areas (keys vary per layer)."""
+    names: list[str] = []
+    for feature in features:
+        properties = feature.get("properties") or {}
+        name = None
+        for key, value in properties.items():
+            if isinstance(value, str) and "name" in key.lower():
+                name = value
+                break
+        if name is None:
+            name = next((v for v in properties.values() if isinstance(v, str)), None)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _zonal_stats_from_zip(zip_bytes: bytes) -> list[tuple[str, float, float, float, float, int]]:
+    """Per-date statistics from the API's ZIP of clipped GeoTIFFs ({date}.tif).
+
+    The API has already clipped each raster to the polygon (outside pixels are
+    nodata), so no geometry work is needed here: read each band masked and
+    reduce it. Dates with no valid pixel are skipped."""
+    import io
+    import zipfile
+
+    # Imported lazily: rasterio is only needed by this tool, and keeping it out
+    # of module import keeps `mcp run` startup light.
+    from rasterio.io import MemoryFile
+
+    rows: list[tuple[str, float, float, float, float, int]] = []
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        for name in sorted(archive.namelist()):
+            if not name.lower().endswith((".tif", ".tiff")):
+                continue
+            with MemoryFile(archive.read(name)) as memory, memory.open() as src:
+                band = src.read(1, masked=True)
+                valid = int(band.count())
+                if valid == 0:
+                    continue
+                stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                rows.append(
+                    (
+                        stem,
+                        round(float(band.mean()), 4),
+                        float(band.min()),
+                        float(band.max()),
+                        round(float(band.std()), 4),
+                        valid,
+                    )
+                )
+    return rows
 
 
 # ── ERROR TRANSLATION ─────────────────────────────────────────────────────────
@@ -588,6 +645,73 @@ def register_tools(mcp, get_client: GetClient, ctx: ContextBuilder) -> None:
             description=description,
             total_matches=len(features),
             matches=[_summarize_feature(f) for f in features],
+        )
+
+    @mcp.tool(name="get_polygon_climate_stats",
+            description="Zonal climate statistics for an administrative area: finds the area's polygon (same search as find_admin_area), clips the raster time series to it server-side, and returns per-date statistics (mean, min, max, std, valid pixels) over the area. The polygon never travels through the conversation. Get the layer from list_admin_area_layers and workspace/store from list_raster_layers. start_date/end_date are ISO YYYY-MM-DD dates, EXCEPT with temporality='climatology', where they are two-digit months '01'..'12'. Omitting end_date means a single date. If several areas match the description, the statistics cover all of them together - refine the search text for a single area.")
+    @_tool_errors
+    async def get_polygon_climate_stats(
+        layer: str,
+        description: str,
+        workspace: str,
+        store: str,
+        start_date: str,
+        end_date: str | None = None,
+        temporality: Literal["daily", "monthly", "annual", "climatology"] = "daily",
+    ) -> str | PolygonAreaStats:
+        if temporality == "climatology":
+            _validate_climatology_months(start_date, end_date if end_date is not None else start_date)
+        elif end_date is None:
+            _iso_date(start_date, "start_date")
+        else:
+            _validate_date_range(start_date, end_date)
+        client = await get_client()
+        try:
+            geojson = await client.get_geoserver_admin_area_polygon(
+                layer=layer, description=description
+            )
+        except AClimateAPIError as exc:
+            if exc.status_code == 404:
+                return (
+                    f"No administrative area in layer {layer!r} matches "
+                    f"{description!r}. Check the layer name with "
+                    "list_admin_area_layers, or try a shorter search text "
+                    "(the match is partial and case-insensitive)."
+                )
+            raise
+        features = (geojson or {}).get("features") or []
+        if not features:
+            return (
+                f"No administrative area in layer {layer!r} matches "
+                f"{description!r}. Try a shorter search text (the match is "
+                "partial and case-insensitive)."
+            )
+        request = PolygonDataRequest(
+            polygon=geojson,
+            start_date=start_date,
+            end_date=end_date,
+            workspace=workspace,
+            store=store,
+            temporality=temporality,
+        )
+        zip_bytes = await client.post_geoserver_polygon_data(request)
+        stats = _cap_raw(_zonal_stats_from_zip(zip_bytes), "get_polygon_climate_stats")
+        if not stats:
+            return (
+                "The clipped rasters contain no valid pixels for these "
+                "parameters. The area may fall outside the raster coverage, or "
+                "there is no data for these dates; check the layer/store with "
+                "list_raster_layers."
+            )
+        return PolygonAreaStats(
+            layer=layer,
+            description=description,
+            matched_areas=_extract_area_names(features),
+            workspace=workspace,
+            store=store,
+            temporality=temporality,
+            total_dates=len(stats),
+            stats=stats,
         )
 
     @mcp.tool(name="get_point_data_from_coordinates",
